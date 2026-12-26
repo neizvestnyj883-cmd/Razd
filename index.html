@@ -9419,6 +9419,515 @@
         return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
       }
 
+      // ---------- REALISTIC SHORELINE ENGINE (organic banks, shallows, foam, beaches, reeds) ----------
+      function smoothstep(e0, e1, x) {
+        let t = (x - e0) / (e1 - e0);
+        t = t < 0 ? 0 : (t > 1 ? 1 : t);
+        return t * t * (3 - 2 * t);
+      }
+
+      function hash2i(ix, iy, seed) {
+        let h = Math.imul(ix | 0, 374761393) + Math.imul(iy | 0, 668265263) + Math.imul(seed | 0, 1442695041);
+        h = Math.imul(h ^ (h >>> 13), 1274126177);
+        h ^= h >>> 16;
+        return (h >>> 0) / 4294967296;
+      }
+
+      function vnoise2(x, y, seed) {
+        const ix = Math.floor(x), iy = Math.floor(y);
+        const fx = x - ix, fy = y - iy;
+        const ux = fx * fx * (3 - 2 * fx);
+        const uy = fy * fy * (3 - 2 * fy);
+        const a = hash2i(ix, iy, seed);
+        const b = hash2i(ix + 1, iy, seed);
+        const c = hash2i(ix, iy + 1, seed);
+        const d = hash2i(ix + 1, iy + 1, seed);
+        return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+      }
+
+      // Water cells: terrain 4 + the water flowing under intact bridges (y=14 and y=26)
+      function shoreIsWaterCell(gx, gy, grid) {
+        if (gx < 0 || gy < 0 || gx >= MAP_W || gy >= MAP_H) return false;
+        const t = (grid || state.mapGrid)[gy][gx];
+        return t === 4 || ((gy === 14 || gy === 26) && gx >= 24 && gx <= 26);
+      }
+
+      let _shoreFieldCache = null;
+      // Signed distance field (in tile units, + = water, - = land) sampled 4x per tile, plus swamp "mud" proximity
+      function getShoreField() {
+        if (_shoreFieldCache && _shoreFieldCache.grid === state.mapGrid) return _shoreFieldCache;
+        const grid = state.mapGrid;
+        const S = 4;
+        const LW = MAP_W * S + 1, LH = MAP_H * S + 1;
+        const sd = new Float32Array(LW * LH);
+        const mud = new Float32Array(LW * LH);
+        const R = 4;
+        for (let j = 0; j < LH; j++) {
+          const gy = -0.5 + j / S;
+          for (let i = 0; i < LW; i++) {
+            const gx = -0.5 + i / S;
+            const cx0 = Math.floor(gx + 0.5), cy0 = Math.floor(gy + 0.5);
+            let minW = 99, minL = 99, mudAcc = 0;
+            for (let dy = -R; dy <= R; dy++) {
+              const cy = cy0 + dy;
+              if (cy < 0 || cy >= MAP_H) continue;
+              const row = grid[cy];
+              for (let dx = -R; dx <= R; dx++) {
+                const cx = cx0 + dx;
+                if (cx < 0 || cx >= MAP_W) continue;
+                const t = row[cx];
+                let ddx = Math.abs(gx - cx) - 0.5;
+                let ddy = Math.abs(gy - cy) - 0.5;
+                if (ddx < 0) ddx = 0;
+                if (ddy < 0) ddy = 0;
+                const dist = Math.sqrt(ddx * ddx + ddy * ddy);
+                const isW = t === 4 || ((cy === 14 || cy === 26) && cx >= 24 && cx <= 26);
+                if (isW) {
+                  if (dist < minW) minW = dist;
+                } else if (dist < minL) {
+                  minL = dist;
+                }
+                if (t === 5 && dist < 1.9) mudAcc += 1 - dist / 1.9;
+              }
+            }
+            const v = minW <= 0.0001 ? minL : -minW;
+            sd[j * LW + i] = v > 2.6 ? 2.6 : (v < -2.6 ? -2.6 : v);
+            mud[j * LW + i] = mudAcc * 0.72 > 1 ? 1 : mudAcc * 0.72;
+          }
+        }
+        _shoreFieldCache = { grid, S, LW, LH, sd, mud };
+        return _shoreFieldCache;
+      }
+
+      function shoreSignedAt(gx, gy, field) {
+        const F = field || getShoreField();
+        const S = F.S, LW = F.LW, LH = F.LH, sd = F.sd;
+        let u = (gx + 0.5) * S, v = (gy + 0.5) * S;
+        if (u < 0) u = 0; else if (u > LW - 1.001) u = LW - 1.001;
+        if (v < 0) v = 0; else if (v > LH - 1.001) v = LH - 1.001;
+        const i0 = u | 0, j0 = v | 0;
+        const fu = u - i0, fv = v - j0;
+        const k = j0 * LW + i0;
+        const s0 = sd[k] + (sd[k + 1] - sd[k]) * fu;
+        const s1 = sd[k + LW] + (sd[k + LW + 1] - sd[k + LW]) * fu;
+        return s0 + (s1 - s0) * fv;
+      }
+
+      function shoreMudAt(gx, gy, field) {
+        const F = field || getShoreField();
+        const S = F.S, LW = F.LW, LH = F.LH, md = F.mud;
+        let u = (gx + 0.5) * S, v = (gy + 0.5) * S;
+        if (u < 0) u = 0; else if (u > LW - 1.001) u = LW - 1.001;
+        if (v < 0) v = 0; else if (v > LH - 1.001) v = LH - 1.001;
+        const i0 = u | 0, j0 = v | 0;
+        const fu = u - i0, fv = v - j0;
+        const k = j0 * LW + i0;
+        const m0 = md[k] + (md[k + 1] - md[k]) * fu;
+        const m1 = md[k + LW] + (md[k + LW + 1] - md[k + LW]) * fu;
+        return m0 + (m1 - m0) * fv;
+      }
+
+      // Multi-octave fractal displacement of the coastline (in tile units, rotated domain to avoid grid-aligned blobs)
+      function shoreCoastOffset(gx, gy) {
+        const rx = gx * 0.8253 - gy * 0.5646;
+        const ry = gx * 0.5646 + gy * 0.8253;
+        return (vnoise2(rx * 0.62 + 3.7, ry * 0.62 + 1.3, 11) - 0.5) * 0.90
+             + (vnoise2(rx * 1.52 + 9.1, ry * 1.52 + 4.4, 23) - 0.5) * 0.42
+             + (vnoise2(rx * 3.70 + 1.7, ry * 3.70 + 8.2, 37) - 0.5) * 0.12;
+      }
+
+      // Signed distance with organic coast (+ = water, - = land), in tile units
+      function shoreDistAt(gx, gy, field) {
+        return shoreSignedAt(gx, gy, field) + shoreCoastOffset(gx, gy);
+      }
+
+      // Beach width along the coast: narrow grassy/sandy banks up north, broad beaches on the southern sea
+      function shoreBeachWidth(gx, gy) {
+        const rx = gx * 0.8253 - gy * 0.5646;
+        const ry = gx * 0.5646 + gy * 0.8253;
+        const sea = smoothstep(28, 42, gy);
+        return (0.115 + 0.30 * sea) * (0.35 + 1.05 * vnoise2(rx * 0.85 + 4.2, ry * 0.85 + 6.3, 51));
+      }
+
+      // Per-pixel painter for water + shore band (rendered at half resolution, smoothly upscaled onto the terrain cache)
+      const SHORE_LAYER_SCALE = 0.5;
+      function paintShoreLayer() {
+        const F = getShoreField();
+        if (_shoreFieldCache._layer && _shoreFieldCache._layerGrid === state.mapGrid) return _shoreFieldCache._layer;
+        const S = F.S, LW = F.LW, LH = F.LH, sdArr = F.sd, mudArr = F.mud;
+        const lw = Math.max(1, Math.round(_tcW * SHORE_LAYER_SCALE));
+        const lh = Math.max(1, Math.round(_tcH * SHORE_LAYER_SCALE));
+        const layer = document.createElement('canvas');
+        layer.width = lw;
+        layer.height = lh;
+        const lctx = layer.getContext('2d');
+        const img = lctx.createImageData(lw, lh);
+        const data = img.data;
+        const stepX = _tcW / lw, stepY = _tcH / lh;
+        const invHW = 1 / (TILE_W / 2), invHH = 1 / (TILE_H / 2);
+        const grid = state.mapGrid;
+        const LWm1 = LW - 2, LHm1 = LH - 2;
+        let p = 0;
+        for (let py = 0; py < lh; py++) {
+          const wy = _tcMinY + (py + 0.5) * stepY;
+          const wyH = wy * invHH;
+          for (let px = 0; px < lw; px++, p += 4) {
+            const wx = _tcMinX + (px + 0.5) * stepX;
+            const wxW = wx * invHW;
+            const gx = (wxW + wyH) * 0.5;
+            const gy = (wyH - wxW) * 0.5;
+            if (gx < -0.5 || gy < -0.5 || gx > MAP_W - 0.5 || gy > MAP_H - 0.5) continue;
+            const ix = Math.floor(gx + 0.5), iy = Math.floor(gy + 0.5);
+            const tCell = grid[iy][ix];
+
+            // bilinear SDF
+            const u = (gx + 0.5) * S, v = (gy + 0.5) * S;
+            let i0 = u | 0, j0 = v | 0;
+            if (i0 > LWm1) i0 = LWm1;
+            if (j0 > LHm1) j0 = LHm1;
+            const fu = u - i0, fv = v - j0;
+            const k = j0 * LW + i0;
+            const s0 = sdArr[k] + (sdArr[k + 1] - sdArr[k]) * fu;
+            const s1 = sdArr[k + LW] + (sdArr[k + LW + 1] - sdArr[k + LW]) * fu;
+            const sdv = s0 + (s1 - s0) * fv;
+            if (sdv < -1.45) continue; // deep inland: leave land tiles untouched
+
+            // rotated noise domain
+            const nrx = gx * 0.8253 - gy * 0.5646;
+            const nry = gx * 0.5646 + gy * 0.8253;
+            const c1 = vnoise2(nrx * 0.62 + 3.7, nry * 0.62 + 1.3, 11) - 0.5;
+            const c2 = vnoise2(nrx * 1.52 + 9.1, nry * 1.52 + 4.4, 23) - 0.5;
+            const c3 = vnoise2(nrx * 3.70 + 1.7, nry * 3.70 + 8.2, 37) - 0.5;
+            let d = sdv + c1 * 0.90 + c2 * 0.42 + c3 * 0.12;
+            const onWater = tCell === 4 || ((iy === 14 || iy === 26) && ix >= 24 && ix <= 26);
+            if (onWater && (ix === 0 || iy === 0 || ix === MAP_W - 1 || iy === MAP_H - 1) && d < 0.014) d = 0.014;
+
+            const sea = smoothstep(28, 42, gy);
+            let r = 0, g = 0, b = 0, a = 0;
+
+            if (d >= 0) {
+              // ---- WATER: depth-graded shallows, shelf mottling, foam lace & a broken secondary wave line ----
+              const shelfN = vnoise2(nrx * 1.15 + 6.3, nry * 1.15 + 2.8, 61) - 0.5;
+              let sh = Math.exp(-d / (0.34 + 0.10 * sea)) * (1 + shelfN * 0.44);
+              if (sh < 0) sh = 0; else if (sh > 1.28) sh = 1.28;
+              const vs = Math.exp(-d / 0.052);
+              const dr = 50 - 15 * sea, dg = 84 - 17 * sea, db = 104 - 12 * sea; // deep slate / sea blue
+              const mr = 78, mg = 139, mb = 146;                                   // turquoise mid-shallow
+              const vr = 156, vg = 190, vb = 176;                                  // pale aqua-sand at the very edge
+              r = dr + (mr - dr) * sh;
+              g = dg + (mg - dg) * sh;
+              b = db + (mb - db) * sh;
+              const vk = vs * 0.88;
+              r += (vr - r) * vk; g += (vg - g) * vk; b += (vb - b) * vk;
+              const tint = c1 * 14 + shelfN * 10;
+              r += tint; g += tint * 1.05; b += tint * 0.9;
+
+              const fn = vnoise2(nrx * 5.2 + 2.2, nry * 5.2 + 9.3, 71);
+              const fn2 = vnoise2(nrx * 2.05 + 8.2, nry * 2.05 + 1.4, 73);
+              const fgate = smoothstep(0.40, 0.64, fn * 0.48 + fn2 * 0.52 + c2 * 0.42);
+              const fw = 0.048 + 0.022 * fn2;
+              const f1 = d < fw ? 1 - d / fw : 0;
+              let foam = f1 * f1 * (0.30 + 0.70 * fgate) * 0.92;
+              const dR = 0.115 + c2 * 0.10 + (fn2 - 0.5) * 0.05;
+              const ring = (d - dR) / 0.026;
+              const f2 = Math.exp(-ring * ring) * fgate * 0.42;
+              if (f2 > foam) foam = f2;
+              if (foam > 0.94) foam = 0.94;
+              if (foam > 0.01) {
+                r += (236 - r) * foam; g += (245 - g) * foam; b += (242 - b) * foam;
+              }
+              a = 1;
+            } else {
+              // ---- LAND SHORE: sand / pebble / muddy bank with wet band, ragged grass blend & foamy lap ----
+              const bb = -d;
+              const bwN = vnoise2(nrx * 0.85 + 4.2, nry * 0.85 + 6.3, 51);
+              const bw = (0.115 + 0.30 * sea) * (0.35 + 1.05 * bwN);
+              if (bb < bw) {
+                const m0 = mudArr[k] + (mudArr[k + 1] - mudArr[k]) * fu;
+                const m1 = mudArr[k + LW] + (mudArr[k + LW + 1] - mudArr[k + LW]) * fu;
+                let mudv = m0 + (m1 - m0) * fv;
+                if (mudv > 1) mudv = 1;
+                const t = bb / bw;
+                const m1n = vnoise2(nrx * 4.4 + 1.1, nry * 4.4 + 7.6, 83) - 0.5;
+                const m2n = vnoise2(nrx * 9.3 + 3.3, nry * 9.3 + 2.4, 85) - 0.5;
+                const warm = vnoise2(nrx * 0.7 + 9.9, nry * 0.7 + 2.2, 87) - 0.5;
+                // dry sand
+                let sr = 204 + m1n * 30 + m2n * 14 + warm * 12;
+                let sg = 184 + m1n * 25 + m2n * 12 + warm * 6;
+                let sb = 141 + m1n * 20 + m2n * 10 - warm * 4;
+                // wet band hugging the waterline
+                const wet = smoothstep(0.24, 0.0, t + c2 * 0.36 + m1n * 0.12);
+                sr += (150 - sr) * wet * 0.88;
+                sg += (129 - sg) * wet * 0.88;
+                sb += (97 - sb) * wet * 0.88;
+                // swamp mud
+                if (mudv > 0.01) {
+                  const mk = mudv * 0.82 > 0.82 ? 0.82 : mudv * 0.82;
+                  sr += (102 - sr) * mk; sg += (94 - sg) * mk; sb += (63 - sb) * mk;
+                }
+                // pebble specks
+                if (m2n > 0.31) {
+                  const pk = (m2n - 0.31) * 1.9;
+                  sr -= 30 * pk; sg -= 27 * pk; sb -= 21 * pk;
+                }
+                // ragged blend into the grass
+                const eN = vnoise2(nrx * 3.25 + 5.5, nry * 3.25 + 0.7, 77) - 0.5;
+                const tt = t + eN * 0.62 + m1n * 0.20;
+                a = 1 - smoothstep(0.56, 0.98, tt);
+                // foamy lap onto the sand
+                const fn = vnoise2(nrx * 5.2 + 2.2, nry * 5.2 + 9.3, 71);
+                const fn2 = vnoise2(nrx * 2.05 + 8.2, nry * 2.05 + 1.4, 73);
+                const lapW = 0.034 + 0.02 * fn2;
+                if (bb < lapW) {
+                  const lap = (1 - bb / lapW) * smoothstep(0.44, 0.66, fn * 0.52 + fn2 * 0.48 + c2 * 0.25) * 0.88;
+                  if (lap > 0) {
+                    sr += (236 - sr) * lap; sg += (243 - sg) * lap; sb += (238 - sb) * lap;
+                    if (lap > a) a = lap;
+                  }
+                }
+                r = sr; g = sg; b = sb;
+              }
+            }
+            if (a > 0.004) {
+              data[p] = r;
+              data[p + 1] = g;
+              data[p + 2] = b;
+              data[p + 3] = a * 255;
+            }
+          }
+        }
+        lctx.putImageData(img, 0, 0);
+        F._layer = layer;
+        F._layerGrid = state.mapGrid;
+        return layer;
+      }
+
+      // Full-resolution hand-painted details on top of the shore layer:
+      // ripples, lily pads, shore rocks, sand ripples, pebbles and reed / cattail clumps.
+      function paintShoreDetails(tc) {
+        const F = getShoreField();
+        const grid = state.mapGrid;
+        const busy = new Set();
+        for (const p of state.pois) {
+          const ts = p.tiles || [{ x: p.x, y: p.y }];
+          for (const t of ts) busy.add(t.x + ',' + t.y);
+        }
+        const isBusyTile = (gx, gy) => {
+          const ix = Math.floor(gx + 0.5), iy = Math.floor(gy + 0.5);
+          if (ix < 0 || iy < 0 || ix >= MAP_W || iy >= MAP_H) return true;
+          return grid[iy][ix] === 1 || busy.has(ix + ',' + iy);
+        };
+        tc.save();
+        tc.lineCap = 'round';
+
+        // 1) Soft ripple strokes on the water surface (denser in the shallows)
+        let placed = 0;
+        for (let k = 0; k < 14000 && placed < 980; k++) {
+          const gx = -0.4 + hash2i(k, 3, 301) * (MAP_W + 0.8);
+          const gy = -0.4 + hash2i(k, 5, 307) * (MAP_H + 0.8);
+          const d = shoreDistAt(gx, gy, F);
+          if (d < 0.04) continue;
+          const { wx, wy } = isoToWorld(gx, gy);
+          const deep = smoothstep(0.06, 0.55, d);
+          const len = 4.5 + hash2i(k, 7, 311) * 10 * (0.72 + 0.28 * deep);
+          const bend = (hash2i(k, 11, 313) - 0.5) * 2.8;
+          const al = (0.085 + 0.15 * (1 - deep * 0.6)) * (0.6 + 0.5 * hash2i(k, 13, 317));
+          tc.strokeStyle = 'rgba(214, 235, 238, ' + al.toFixed(3) + ')';
+          tc.lineWidth = 0.85 + hash2i(k, 17, 331) * 0.65;
+          tc.beginPath();
+          tc.moveTo(wx - len, wy + (hash2i(k, 19, 337) - 0.5) * 2);
+          tc.quadraticCurveTo(wx, wy - bend * 1.5, wx + len, wy + (hash2i(k, 23, 347) - 0.5) * 2);
+          tc.stroke();
+          placed++;
+        }
+
+        // 2) Lily pads with occasional blossoms in calm shallows
+        let lilyClusters = 0;
+        for (let k = 0; k < 9000 && lilyClusters < 34; k++) {
+          const gx = -0.2 + hash2i(k, 131, 601) * (MAP_W + 0.4);
+          const gy = -0.2 + hash2i(k, 137, 607) * (MAP_H + 0.4);
+          const sd = shoreSignedAt(gx, gy, F);
+          if (sd < 0.05) continue;
+          const d = sd + shoreCoastOffset(gx, gy);
+          if (d < 0.06 || d > 0.42) continue;
+          if (isBusyTile(gx, gy)) continue;
+          const calm = (1 - smoothstep(0.3, 0.55, sd)) * (0.35 + 0.65 * smoothstep(0.05, 0.16, sd));
+          if (hash2i(k, 139, 613) > 0.22 + calm * 0.7) continue;
+          const { wx, wy } = isoToWorld(gx, gy);
+          const n = 2 + Math.floor(hash2i(k, 149, 617) * 3);
+          for (let q = 0; q < n; q++) {
+            const ox = (hash2i(k * 11 + q, 151, 619) - 0.5) * 18;
+            const oy = (hash2i(k * 11 + q, 157, 631) - 0.5) * 8;
+            const r = 2.8 + hash2i(k * 11 + q, 163, 641) * 2.2;
+            const rot = hash2i(k * 11 + q, 167, 643) * Math.PI * 2;
+            tc.save();
+            tc.translate(wx + ox, wy + oy);
+            tc.fillStyle = (q % 2 === 0) ? 'rgba(74, 118, 76, 0.92)' : 'rgba(92, 137, 82, 0.90)';
+            tc.beginPath();
+            tc.ellipse(0, 0, r, r * 0.58, 0, 0.24, Math.PI * 2 - 0.24);
+            tc.lineTo(0, 0);
+            tc.closePath();
+            tc.fill();
+            tc.strokeStyle = 'rgba(38, 66, 44, 0.55)';
+            tc.lineWidth = 0.8;
+            tc.stroke();
+            tc.fillStyle = 'rgba(170, 205, 140, 0.35)';
+            tc.beginPath();
+            tc.ellipse(-r * 0.25, -r * 0.16, r * 0.42, r * 0.18, 0, 0, Math.PI * 2);
+            tc.fill();
+            if (hash2i(k * 11 + q, 173, 647) < 0.28) {
+              tc.fillStyle = '#f5e9ef';
+              for (let pp = 0; pp < 5; pp++) {
+                const ang = rot + pp * 1.2566;
+                tc.beginPath();
+                tc.ellipse(Math.cos(ang) * 1.8, Math.sin(ang) * 1.05 - 0.4, 1.7, 0.95, ang * 0.5, 0, Math.PI * 2);
+                tc.fill();
+              }
+              tc.fillStyle = '#f2cf6b';
+              tc.beginPath();
+              tc.arc(0, -0.4, 0.95, 0, Math.PI * 2);
+              tc.fill();
+            }
+            tc.restore();
+          }
+          lilyClusters++;
+        }
+
+        // 3) Half-submerged stones right on the waterline
+        let rocks = 0;
+        for (let k = 0; k < 9000 && rocks < 46; k++) {
+          const gx = -0.3 + hash2i(k, 101, 501) * (MAP_W + 0.6);
+          const gy = -0.3 + hash2i(k, 103, 503) * (MAP_H + 0.6);
+          const d = shoreDistAt(gx, gy, F);
+          if (d < -0.035 || d > 0.05) continue;
+          if (isBusyTile(gx, gy)) continue;
+          const { wx, wy } = isoToWorld(gx, gy);
+          const rr = 2.4 + hash2i(k, 107, 509) * 3.2;
+          tc.fillStyle = 'rgba(22, 40, 52, 0.32)';
+          tc.beginPath();
+          tc.ellipse(wx + 0.5, wy + rr * 0.62, rr * 1.25, rr * 0.55, 0, 0, Math.PI * 2);
+          tc.fill();
+          const tone = 104 + Math.floor(hash2i(k, 109, 521) * 32);
+          tc.fillStyle = 'rgb(' + tone + ',' + (tone + 2) + ',' + (tone + 4) + ')';
+          tc.beginPath();
+          tc.moveTo(wx - rr, wy + rr * 0.35);
+          tc.quadraticCurveTo(wx - rr * 0.9, wy - rr * 0.75, wx - rr * 0.1, wy - rr * 0.8);
+          tc.quadraticCurveTo(wx + rr * 0.95, wy - rr * 0.6, wx + rr, wy + rr * 0.35);
+          tc.quadraticCurveTo(wx, wy + rr * 0.8, wx - rr, wy + rr * 0.35);
+          tc.fill();
+          tc.fillStyle = 'rgba(214, 210, 196, 0.42)';
+          tc.beginPath();
+          tc.ellipse(wx - rr * 0.22, wy - rr * 0.38, rr * 0.5, rr * 0.24, -0.25, 0, Math.PI * 2);
+          tc.fill();
+          rocks++;
+        }
+
+        // 4) Sand ripples, pebbles and shell flecks on the beaches
+        let beachMarks = 0;
+        for (let k = 0; k < 16000 && beachMarks < 460; k++) {
+          const gx = -0.3 + hash2i(k, 41, 401) * (MAP_W + 0.6);
+          const gy = 17 + hash2i(k, 43, 409) * (MAP_H - 17.6);
+          const sd = shoreSignedAt(gx, gy, F);
+          if (sd > -0.02) continue;
+          const d = sd + shoreCoastOffset(gx, gy);
+          if (d > 0) continue;
+          const bb = -d;
+          const bw = shoreBeachWidth(gx, gy);
+          if (bb > bw * 0.86) continue;
+          if (isBusyTile(gx, gy)) continue;
+          const { wx, wy } = isoToWorld(gx, gy);
+          const t = bb / bw;
+          const kind = hash2i(k, 47, 419);
+          if (kind < 0.55) {
+            const len = 3.5 + hash2i(k, 53, 421) * 5.5;
+            const slope = (hash2i(k, 59, 431) - 0.5) * 2.2;
+            tc.strokeStyle = (hash2i(k, 61, 433) < 0.5 ? 'rgba(146, 120, 84, ' : 'rgba(240, 226, 192, ')
+              + (0.13 + 0.14 * (1 - t) + 0.08 * t).toFixed(3) + ')';
+            tc.lineWidth = 0.8 + hash2i(k, 67, 439) * 0.5;
+            tc.beginPath();
+            tc.moveTo(wx - len, wy + slope);
+            tc.quadraticCurveTo(wx, wy - 1.6, wx + len, wy + slope);
+            tc.stroke();
+          } else if (kind < 0.9) {
+            const nP = 1 + Math.floor(hash2i(k, 71, 443) * 3);
+            for (let q = 0; q < nP; q++) {
+              const ox = (hash2i(k * 7 + q, 73, 449) - 0.5) * 12;
+              const oy = (hash2i(k * 7 + q, 79, 457) - 0.5) * 5;
+              const rr = 0.9 + hash2i(k * 7 + q, 83, 461) * 1.5;
+              const tone = 110 + Math.floor(hash2i(k * 7 + q, 89, 463) * 50);
+              tc.fillStyle = 'rgba(70, 58, 44, 0.32)';
+              tc.beginPath();
+              tc.ellipse(wx + ox + 0.6, wy + oy + 0.9, rr * 1.15, rr * 0.6, 0, 0, Math.PI * 2);
+              tc.fill();
+              tc.fillStyle = 'rgb(' + tone + ',' + (tone - 8) + ',' + (tone - 20) + ')';
+              tc.beginPath();
+              tc.ellipse(wx + ox, wy + oy, rr, rr * 0.62, 0, 0, Math.PI * 2);
+              tc.fill();
+              tc.fillStyle = 'rgba(255, 246, 224, 0.35)';
+              tc.beginPath();
+              tc.ellipse(wx + ox - rr * 0.3, wy + oy - rr * 0.22, rr * 0.4, rr * 0.22, 0, 0, Math.PI * 2);
+              tc.fill();
+            }
+          } else {
+            tc.fillStyle = 'rgba(250, 240, 215, 0.55)';
+            tc.beginPath();
+            tc.ellipse(wx, wy, 1.3, 0.8, 0, 0, Math.PI * 2);
+            tc.fill();
+          }
+          beachMarks++;
+        }
+
+        // 5) Reed & cattail clumps in the shallows (more likely on muddy banks near swamps)
+        let reedClusters = 0;
+        for (let k = 0; k < 12000 && reedClusters < 86; k++) {
+          const gx = -0.2 + hash2i(k, 191, 701) * (MAP_W + 0.4);
+          const gy = -0.2 + hash2i(k, 193, 709) * (MAP_H + 0.4);
+          const sd = shoreSignedAt(gx, gy, F);
+          if (sd > 0.25 || sd < -0.25) continue;
+          const d = sd + shoreCoastOffset(gx, gy);
+          if (d < -0.05 || d > 0.13) continue;
+          if (isBusyTile(gx, gy)) continue;
+          const mudv = shoreMudAt(gx, gy, F);
+          if (hash2i(k, 197, 719) > 0.16 + mudv * 0.75) continue;
+          const { wx, wy } = isoToWorld(gx, gy);
+          const blades = 6 + Math.floor(hash2i(k, 199, 727) * 8);
+          const baseSpread = 5 + hash2i(k, 211, 733) * 7;
+          if (d > -0.01) {
+            tc.fillStyle = 'rgba(20, 42, 52, 0.20)';
+            tc.beginPath();
+            tc.ellipse(wx, wy + 1.5, baseSpread * 1.15, 2.6, 0, 0, Math.PI * 2);
+            tc.fill();
+          }
+          for (let q = 0; q < blades; q++) {
+            const bx = wx + (hash2i(k * 13 + q, 223, 739) - 0.5) * baseSpread * 2;
+            const by = wy + (hash2i(k * 13 + q, 227, 743) - 0.5) * baseSpread * 0.7;
+            const hgt = 8 + hash2i(k * 13 + q, 229, 751) * 15;
+            const lean = (hash2i(k * 13 + q, 233, 757) - 0.5) * 9;
+            const gcol = ['#47603a', '#587341', '#6b8147', '#7d8c4f'][Math.floor(hash2i(k * 13 + q, 239, 761) * 4)];
+            tc.strokeStyle = gcol;
+            tc.lineWidth = 1.15 + hash2i(k * 13 + q, 241, 769) * 0.5;
+            tc.beginPath();
+            tc.moveTo(bx, by);
+            tc.quadraticCurveTo(bx + lean * 0.35, by - hgt * 0.6, bx + lean, by - hgt);
+            tc.stroke();
+            if (hash2i(k * 13 + q, 251, 773) < 0.30) {
+              const hx = bx + lean * 0.86, hy = by - hgt * 0.88;
+              const ang = Math.atan2(lean * 0.5, hgt);
+              tc.fillStyle = '#5b3b22';
+              tc.beginPath();
+              tc.ellipse(hx, hy, 1.55, 3.6, ang, 0, Math.PI * 2);
+              tc.fill();
+              tc.fillStyle = 'rgba(168, 128, 84, 0.55)';
+              tc.beginPath();
+              tc.ellipse(hx - 0.4, hy - 1.1, 0.6, 1.6, ang, 0, Math.PI * 2);
+              tc.fill();
+            }
+          }
+          reedClusters++;
+        }
+        tc.restore();
+      }
+
       function initMapSprites() {
         for (const [k, uri] of Object.entries(MAP_SPRITE_URIS)) {
           const img = new Image();
@@ -9595,35 +10104,23 @@
         const groveNoise = (x, y) => Math.sin(x * 0.42 + y * 0.29) * 0.5 + Math.cos(x * 0.21 - y * 0.47) * 0.5;
         const extraForests = new Map();
 
-        // PASS 1A: Land ground (meadow, wheat, roads, swamps)
+        // PASS 1A: Land ground (meadow, wheat, roads, swamps) + soft grass underlay beneath water cells
         for (let y = 0; y < MAP_H; y++) {
           for (let x = 0; x < MAP_W; x++) {
             const t = state.mapGrid[y][x];
-            if (t === 4 || ((y === 14 || y === 26) && (x >= 24 && x <= 26)) || (y === 38 && (x >= 22 && x <= 26))) continue;
             const { wx, wy } = isoToWorld(x, y);
             const h = tileHash(x, y);
 
+            if (t === 4 || ((y === 14 || y === 26) && (x >= 24 && x <= 26))) {
+              // Water cells get a plain grass underlay: organic beaches & carved banks need ground beneath them
+              drawTileBase(MAP_SPRITES.r_grass || MAP_SPRITES.t_meadow, wx, wy, 2, 2);
+              continue;
+            }
             if (t === 0) {
+              const shoreTile = isWaterAt(x + 1, y) || isWaterAt(x - 1, y) || isWaterAt(x, y + 1) || isWaterAt(x, y - 1);
               if (wheatSet.has(`${x},${y}`)) {
                 drawTileBase(MAP_SPRITES.t_wheat, wx, wy, 2, 5);
-              } else if (isWaterAt(x + 1, y) || isWaterAt(x - 1, y) || isWaterAt(x, y + 1) || isWaterAt(x, y - 1)) {
-                // Clean straight grass-to-water bank sprite ONLY (zero fake puddles!)
-                const wBR = isWaterAt(x + 1, y);
-                const wBL = isWaterAt(x, y + 1);
-                const wTL = isWaterAt(x - 1, y);
-                const wTR = isWaterAt(x, y - 1);
-                const wCount = (wBR?1:0) + (wBL?1:0) + (wTL?1:0) + (wTR?1:0);
-                if (wCount === 1 && y < 30) {
-                  const bankKey = wBR ? 'dir_bank_g_br' : (wTL ? 'dir_bank_g_tl' : (wBL ? 'dir_bank_g_bl' : 'dir_bank_g_tr'));
-                  drawTileBase(MAP_SPRITES[bankKey] || MAP_SPRITES.r_grass, wx, wy, 2, 4);
-                } else {
-                  drawTileBase(MAP_SPRITES.r_grass || MAP_SPRITES.t_meadow, wx, wy, 2, 2);
-                }
-                if (!nearPoi(x, y, 0) && !nearRoad(x, y, 0)) {
-                  if (y < 20 && h < 0.36) extraForests.set(`${x},${y}`, h < 0.16 ? 'rock' : 'pine');
-                  else if (y >= 30 && h < 0.62) extraForests.set(`${x},${y}`, h < 0.32 ? 'pine' : 'mixed');
-                }
-              } else if (h < 0.18) {
+              } else if (h < 0.18 && !shoreTile) {
                 drawTileBase(MAP_SPRITES.t_meadow_flower, wx, wy, 2, 2);
               } else {
                 drawTileBase(MAP_SPRITES.r_grass || MAP_SPRITES.t_meadow, wx, wy, 2, 2);
@@ -9639,15 +10136,17 @@
               if (!wheatSet.has(`${x},${y}`) && !nearPoi(x, y, 1) && !nearRoad(x, y, 1)) {
                 const gn = groveNoise(x, y);
                 if (y < 20) {
-                  // NORTH: richer pine forests + rocky crags/hills (including near banks!)
-                  if (h < 0.26 && gn > -0.15) {
+                  // NORTH: richer pine forests + rocky crags/hills (keep beach edges free of crags)
+                  if (!shoreTile && h < 0.26 && gn > -0.15) {
                     extraForests.set(`${x},${y}`, 'rock');
                   } else if (gn > 0.08 || h < 0.56) {
                     extraForests.set(`${x},${y}`, 'pine');
                   }
                 } else if (y >= 30) {
-                  // SOUTH: heavily forested with lush pine & mixed woodlands (forests only!)
-                  if (gn > -0.25 || h < 0.78) {
+                  // SOUTH: lush pine & mixed woodlands; keep shore tiles airier so beaches stay readable
+                  if (shoreTile) {
+                    if (h < 0.34) extraForests.set(`${x},${y}`, h < 0.2 ? 'pine' : 'mixed');
+                  } else if (gn > -0.25 || h < 0.78) {
                     extraForests.set(`${x},${y}`, h < 0.52 ? 'pine' : 'mixed');
                   }
                 } else {
@@ -9669,45 +10168,14 @@
           }
         }
 
-        // PASS 1B: SEAMLESS continuous flowing river & bay water (ZERO diamond cell divisions!)
+        // PASS 1B: ORGANIC SHORELINE — displaced coast, depth-graded shallows, foam, sand & pebble beaches
+        const shoreLayer = paintShoreLayer();
         tc.save();
-        tc.beginPath();
-        for (let y = 0; y < MAP_H; y++) {
-          for (let x = 0; x < MAP_W; x++) {
-            const isWater = state.mapGrid[y][x] === 4 || ((y === 14 || y === 26) && (x >= 24 && x <= 26)) || (y === 38 && (x >= 22 && x <= 26));
-            if (!isWater) continue;
-            const { wx, wy } = isoToWorld(x, y);
-            const hw = TILE_W / 2 + 1.0;
-            const hh = TILE_H / 2 + 1.0;
-            tc.moveTo(wx, wy - hh);
-            tc.lineTo(wx + hw, wy);
-            tc.lineTo(wx, wy + hh);
-            tc.lineTo(wx - hw, wy);
-            tc.closePath();
-          }
-        }
-        tc.clip();
-        // Rich deep muted slate-blue base
-        const waterGrad = tc.createLinearGradient(0, _tcMinY, 0, _tcMaxY);
-        waterGrad.addColorStop(0, '#365568');
-        waterGrad.addColorStop(0.55, '#2f4d60');
-        waterGrad.addColorStop(1, '#274254');
-        tc.fillStyle = waterGrad;
-        tc.fillRect(_tcMinX, _tcMinY, _tcW, _tcH);
-
-        // Subtle hand-painted medieval water ripples scattered organically (no stripes!)
-        tc.strokeStyle = 'rgba(155, 192, 206, 0.24)';
-        tc.lineWidth = 1.4;
-        tc.beginPath();
-        for (let k = 0; k < 520; k++) {
-          const rx = _tcMinX + tileHash(k, 17) * _tcW;
-          const ry = _tcMinY + tileHash(k, 53) * _tcH;
-          const rl = 8 + tileHash(k, 91) * 14;
-          tc.moveTo(rx - rl, ry);
-          tc.quadraticCurveTo(rx, ry - 2.6, rx + rl, ry);
-        }
-        tc.stroke();
+        tc.imageSmoothingEnabled = true;
+        tc.imageSmoothingQuality = 'high';
+        tc.drawImage(shoreLayer, _tcMinX, _tcMinY, _tcW, _tcH);
         tc.restore();
+        paintShoreDetails(tc);
 
         // PASS 2: Bridge approach abutments + continuous full-span bridges!
         const drawAbutment = (img, gx, gy, scaleW = 1.04, offsetY = 0) => {
